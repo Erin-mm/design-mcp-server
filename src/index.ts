@@ -7,11 +7,16 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import AdmZip from "adm-zip";
 import { readPsd } from "ag-psd";
+import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
 import { access } from "node:fs/promises";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import { z } from "zod";
+
+const execFileAsync = promisify(execFile);
 
 const parseSketchArgsSchema = z.object({
   filePath: z.string().min(1, "filePath is required")
@@ -176,6 +181,12 @@ type LoadedSketch = {
   };
 };
 
+type SketchCacheEntry = {
+  mtimeMs: number;
+  size: number;
+  loaded: LoadedSketch;
+};
+
 type NodeCatalogItem = {
   page: string;
   id: string;
@@ -184,16 +195,114 @@ type NodeCatalogItem = {
   path: string;
 };
 
+const sketchCache = new Map<string, SketchCacheEntry>();
+
 async function ensureReadableFile(filePath: string): Promise<void> {
   await access(filePath);
 }
 
+function resolveSourceFormat(
+  filePath: string,
+  format: "auto" | "sketch" | "psd"
+): "sketch" | "psd" {
+  if (format !== "auto") {
+    return format;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".sketch") {
+    return "sketch";
+  }
+  if (ext === ".psd") {
+    return "psd";
+  }
+  throw new Error(`Unsupported design file extension: ${ext || "(none)"}`);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function compactColor(value: unknown): unknown {
+  if (!isRecord(value)) {
+    return value;
+  }
+  const red = value.red;
+  const green = value.green;
+  const blue = value.blue;
+  const alpha = value.alpha;
+  if (
+    typeof red === "number" &&
+    typeof green === "number" &&
+    typeof blue === "number"
+  ) {
+    return {
+      red,
+      green,
+      blue,
+      alpha: typeof alpha === "number" ? alpha : 1
+    };
+  }
+  return value;
+}
+
+function compactStyle(style: unknown): unknown {
+  if (!isRecord(style)) {
+    return null;
+  }
+  const compactArray = (value: unknown, mapper: (item: Record<string, unknown>) => unknown) =>
+    Array.isArray(value) ? value.filter(isRecord).map(mapper).slice(0, 12) : [];
+
+  return {
+    fills: compactArray(style.fills, (fill) => ({
+      fillType: fill.fillType,
+      isEnabled: fill.isEnabled,
+      color: compactColor(fill.color)
+    })),
+    borders: compactArray(style.borders, (border) => ({
+      thickness: border.thickness,
+      position: border.position,
+      isEnabled: border.isEnabled,
+      color: compactColor(border.color)
+    })),
+    shadows: compactArray(style.shadows, (shadow) => ({
+      isEnabled: shadow.isEnabled,
+      offsetX: shadow.offsetX,
+      offsetY: shadow.offsetY,
+      blurRadius: shadow.blurRadius,
+      spread: shadow.spread,
+      color: compactColor(shadow.color)
+    })),
+    innerShadows: compactArray(style.innerShadows, (shadow) => ({
+      isEnabled: shadow.isEnabled,
+      offsetX: shadow.offsetX,
+      offsetY: shadow.offsetY,
+      blurRadius: shadow.blurRadius,
+      spread: shadow.spread,
+      color: compactColor(shadow.color)
+    })),
+    blur: isRecord(style.blur)
+      ? {
+          isEnabled: style.blur.isEnabled,
+          radius: style.blur.radius,
+          type: style.blur.type
+        }
+      : null,
+    contextSettings: isRecord(style.contextSettings)
+      ? {
+          opacity: style.contextSettings.opacity,
+          blendMode: style.contextSettings.blendMode
+        }
+      : null
+  };
+}
+
 function parseJsonEntry(zip: AdmZip, entryName: string): unknown {
-  const entry = zip.getEntry(entryName);
+  const resolvedEntryName = entryName.endsWith(".json") ? entryName : `${entryName}.json`;
+  const entry = zip.getEntry(entryName) ?? zip.getEntry(resolvedEntryName);
   if (!entry) {
     throw new Error(`Missing required entry in .sketch: ${entryName}`);
   }
-  const raw = zip.readAsText(entry, "utf8");
+  const raw = entry.getData().toString("utf8");
   return JSON.parse(raw);
 }
 
@@ -206,6 +315,42 @@ async function renderSketchPreview(
   sourceEntry: string;
   note: string;
 }> {
+  await mkdir(outputDir, { recursive: true });
+  let nodeExportFailureNote: string | null = null;
+
+  if (nodeId) {
+    const sketchtoolPath = await resolveSketchtoolPath();
+    if (sketchtoolPath) {
+      const before = new Set(await readdir(outputDir));
+      try {
+        await execFileAsync(sketchtoolPath, [
+          "export",
+          "layers",
+          filePath,
+          `--item=${nodeId}`,
+          `--output=${outputDir}`,
+          "--formats=png",
+          "--scales=1"
+        ]);
+        const after = await readdir(outputDir);
+        const created = after.find((name) => !before.has(name));
+        if (created) {
+          return {
+            outputPath: path.resolve(outputDir, created),
+            sourceEntry: `sketchtool:${nodeId}`,
+            note: "Exported node preview with sketchtool."
+          };
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        nodeExportFailureNote = `sketchtool node export failed: ${message}`;
+      }
+    } else {
+      nodeExportFailureNote =
+        "sketchtool was not found; set SKETCHTOOL_PATH or install Sketch outside the Mac App Store.";
+    }
+  }
+
   const zip = new AdmZip(filePath);
   const previewEntries = zip
     .getEntries()
@@ -226,7 +371,6 @@ async function renderSketchPreview(
   const baseName = path.basename(filePath, ".sketch");
   const fileName = `${baseName}-${nodeId ?? "document-preview"}-${stamp}${ext}`;
 
-  await mkdir(outputDir, { recursive: true });
   const targetPath = path.resolve(outputDir, fileName);
   const data = preferred.getData();
   await writeFile(targetPath, data);
@@ -234,17 +378,53 @@ async function renderSketchPreview(
   return {
     outputPath: targetPath,
     sourceEntry: preferred.entryName,
-    note: nodeId
-      ? "Node-level rasterization is not implemented yet; exported document preview as fallback."
-      : "Exported document preview from .sketch archive."
+    note:
+      nodeExportFailureNote ??
+      (nodeId
+        ? "Node-level rasterization did not produce a file; exported document preview as fallback."
+        : "Exported document preview from .sketch archive.")
   };
 }
 
+async function resolveSketchtoolPath(): Promise<string | null> {
+  const candidates = [
+    process.env.SKETCHTOOL_PATH,
+    "/Applications/Sketch.app/Contents/MacOS/sketchtool"
+  ].filter((candidate): candidate is string => Boolean(candidate));
+
+  for (const candidate of candidates) {
+    try {
+      await access(candidate);
+      return candidate;
+    } catch {
+      // Try the next known location.
+    }
+  }
+
+  return null;
+}
+
 function loadSketch(filePath: string): LoadedSketch {
+  const fileStat = statSync(filePath);
+  const cached = sketchCache.get(filePath);
+  if (
+    cached &&
+    cached.mtimeMs === fileStat.mtimeMs &&
+    cached.size === fileStat.size
+  ) {
+    return cached.loaded;
+  }
+
   const zip = new AdmZip(filePath);
   const documentJson = parseJsonEntry(zip, "document.json") as LoadedSketch["documentJson"];
   const metaJson = parseJsonEntry(zip, "meta.json") as LoadedSketch["metaJson"];
-  return { zip, documentJson, metaJson };
+  const loaded = { zip, documentJson, metaJson };
+  sketchCache.set(filePath, {
+    mtimeMs: fileStat.mtimeMs,
+    size: fileStat.size,
+    loaded
+  });
+  return loaded;
 }
 
 function countDescendantLayers(layers: unknown): number {
@@ -388,13 +568,18 @@ function listPagesAndNodes(
   fileName: string;
   pageFilter: string | null;
   query: string | null;
+  totalScanned: number;
   totalMatched: number;
+  returned: number;
+  hasMore: boolean;
   items: NodeCatalogItem[];
 } {
   const { zip, documentJson, metaJson } = loadSketch(filePath);
   const pageRefs = Array.isArray(documentJson.pages) ? documentJson.pages : [];
   const items: NodeCatalogItem[] = [];
   const q = query?.trim().toLowerCase();
+  let totalScanned = 0;
+  let totalMatched = 0;
 
   function walk(nodes: SketchLayerNode[] | undefined, page: string, pathPrefix: string): void {
     if (!Array.isArray(nodes)) {
@@ -405,14 +590,18 @@ function listPagesAndNodes(
       const name = node.name ?? "";
       const nodeClass = node._class ?? "unknown";
       const nodePath = pathPrefix ? `${pathPrefix} / ${name || nodeClass}` : name || nodeClass;
+      totalScanned += 1;
       const matched =
         !q ||
         id.toLowerCase().includes(q) ||
         name.toLowerCase().includes(q) ||
         nodeClass.toLowerCase().includes(q) ||
         nodePath.toLowerCase().includes(q);
-      if (matched && id && items.length < maxItems) {
-        items.push({ page, id, name, nodeClass, path: nodePath });
+      if (matched && id) {
+        totalMatched += 1;
+        if (items.length < maxItems) {
+          items.push({ page, id, name, nodeClass, path: nodePath });
+        }
       }
       walk(node.layers, page, nodePath);
     }
@@ -431,7 +620,10 @@ function listPagesAndNodes(
     fileName: path.basename(filePath),
     pageFilter: pageName ?? null,
     query: query ?? null,
-    totalMatched: items.length,
+    totalScanned,
+    totalMatched,
+    returned: items.length,
+    hasMore: totalMatched > items.length,
     items
   };
 }
@@ -448,17 +640,21 @@ function getNodeContext(
   let page = "";
   let foundNode: SketchLayerNode | null = null;
   let siblingNodes: SketchLayerNode[] = [];
+  const maxChildrenPerNode = 80;
 
   function prune(node: SketchLayerNode, remainDepth: number): unknown {
+    const children = Array.isArray(node.layers) ? node.layers : [];
     return {
       id: node.do_objectID ?? null,
       name: node.name ?? "",
       class: node._class ?? "unknown",
       frame: node.frame ?? null,
-      style: node.style ?? null,
+      style: compactStyle(node.style),
+      childCount: children.length,
+      childrenTruncated: children.length > maxChildrenPerNode,
       children:
-        remainDepth > 0 && Array.isArray(node.layers)
-          ? node.layers.map((child) => prune(child, remainDepth - 1))
+        remainDepth > 0
+          ? children.slice(0, maxChildrenPerNode).map((child) => prune(child, remainDepth - 1))
           : []
     };
   }
@@ -721,9 +917,7 @@ async function createDesignIr(
   format: "auto" | "sketch" | "psd",
   maxSampleNodes = 120
 ): Promise<DesignIrV1> {
-  const ext = path.extname(filePath).toLowerCase();
-  const resolvedFormat: "sketch" | "psd" =
-    format === "auto" ? (ext === ".psd" ? "psd" : "sketch") : format;
+  const resolvedFormat = resolveSourceFormat(filePath, format);
 
   if (resolvedFormat === "sketch") {
     const baseSummary = createSketchSummary(filePath);

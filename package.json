@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Local MCP server for Sketch/PSD design context extraction",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/index.ts",

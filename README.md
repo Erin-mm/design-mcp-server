@@ -32,8 +32,9 @@ This repository now includes a runnable MCP server with two tools:
 
 `render_node_preview` currently supports:
 
-- exporting the archive preview image under `previews/` to local `outputDir`
-- `nodeId` argument is accepted for API stability, but currently uses document preview fallback
+- node-level preview export via `sketchtool export layers --item=<nodeId>` when Sketch CLI is available
+- fallback export from the archive preview image under `previews/`
+- optional `SKETCHTOOL_PATH` env var if Sketch is not installed at `/Applications/Sketch.app/Contents/MacOS/sketchtool`
 
 `parse_psd` currently returns:
 
@@ -65,12 +66,19 @@ Node-id workflow (for very large Sketch files):
 3. Call `render_node_preview` for visual confirmation.
 4. Use `export_codegen_context` or your own prompt with this narrowed context.
 
+Large-file behavior:
+
+- `.sketch` parsing is cached in memory by `filePath + mtime + size`.
+- `list_pages_and_nodes` returns `totalScanned`, `totalMatched`, `returned`, and `hasMore`.
+- `get_node_context` compacts style payloads and caps children per node to keep token usage bounded.
+
 ## Run locally
 
 ```bash
 npm install
 npm run check
-npm run dev
+npm run build
+npm start
 ```
 
 ## Cursor MCP config example
@@ -88,7 +96,9 @@ Add to your MCP config:
 }
 ```
 
-If you want to run TypeScript source directly during development:
+Avoid using `npx tsx` in Cursor MCP config if your npm optional dependencies are unreliable. Prefer the built `dist/index.js` config above.
+
+If you still want to run TypeScript source directly during development:
 
 ```json
 {
