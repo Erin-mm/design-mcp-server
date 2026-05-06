@@ -14,6 +14,8 @@ This repository now includes a runnable MCP server with two tools:
 - `get_design_ir` (normalizes `.sketch` / `.psd` into a shared IR v1)
 - `export_codegen_context` (exports LLM-ready context for React/Vue/HTML generation)
 - `list_pages_and_nodes` (lightweight catalog to find target node ids)
+- `list_visible_top_level_nodes` (first-step list of visible first-level nodes for user selection)
+- `prepare_node_selection` (recommended first-step workflow helper with selection options)
 - `get_node_context` (fetch subtree + parent/sibling context by node id)
 
 `parse_sketch` currently returns:
@@ -58,19 +60,47 @@ This repository now includes a runnable MCP server with two tools:
 - framework-specific implementation hints (`react` / `vue` / `html`)
 - layout hints (primary direction + confidence + reasoning)
 - recommended tool sequence for high-fidelity generation loop
+- optional `targetNodeContext` when `nodeId` is provided, including normalized frame/style/layout data for the selected Sketch node
 
-Node-id workflow (for very large Sketch files):
+`get_node_context` now returns agent-oriented normalized fields in `summary` mode:
 
-1. Call `list_pages_and_nodes` with optional `pageName`/`query` to find target ids.
-2. Call `get_node_context` with `nodeId` to fetch local subtree context only.
-3. Call `render_node_preview` for visual confirmation.
-4. Use `export_codegen_context` or your own prompt with this narrowed context.
+- `absoluteFrame` and `relativeFrame` for each returned node
+- color values as Sketch channel values plus `hex` and CSS `rgba`
+- basic text content and typography when available
+- a direct `css` helper object for common implementation values such as `backgroundColor`, `color`, `fontSize`, `lineHeight`, `fontWeight`, and `borderRadius`
+- corner radius / rotation / resizing metadata when available
+- `layoutSummary` for direct visible children, including inferred row/column direction, gaps, child frames, and primary fills
+
+Use `detailLevel: "raw"` only when you need to inspect original Sketch JSON. Prefer the default `summary` mode for implementation work.
+
+Recommended Sketch-to-code workflow:
+
+1. Call `prepare_node_selection` with the `.sketch` file path.
+2. Present `selectionOptions` to the user and ask which first-level visible node to implement.
+3. Call `render_node_preview` with the chosen `nodeId`.
+4. Show the exported screenshot to the user and ask for confirmation.
+5. Only after the screenshot is confirmed, call `get_node_context` with the same `nodeId`.
+6. Call `export_codegen_context` with the same `nodeId` so the agent receives localized `targetNodeContext` instead of only full-file statistics.
+7. Use the node preview plus `layoutSummary`, normalized colors, frames, borders and typography as the implementation source of truth.
+
+Do not call `get_node_context` before screenshot confirmation. This avoids spending tokens on the wrong subtree.
+
+Use `list_pages_and_nodes` only when you need fuzzy search by name/id/path.
+
+`prepare_node_selection` behavior:
+
+- Defaults to the first page.
+- If the page has exactly one visible root container, it lists that root container's first-level visible children.
+- Returns nodes in the same order as Sketch's left layer panel.
+- Filters out hidden nodes (`isVisible === false`).
+- Includes the next tool call templates for screenshot confirmation and context extraction.
 
 Large-file behavior:
 
 - `.sketch` parsing is cached in memory by `filePath + mtime + size`.
 - `list_pages_and_nodes` returns `totalScanned`, `totalMatched`, `returned`, and `hasMore`.
 - `get_node_context` compacts style payloads and caps children per node to keep token usage bounded.
+- `get_node_context` and `export_codegen_context` support `detailLevel`; keep it as `summary` unless raw Sketch JSON is required.
 
 ## Run locally
 

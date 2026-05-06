@@ -48,7 +48,9 @@ const exportCodegenContextArgsSchema = z.object({
   filePath: z.string().min(1, "filePath is required"),
   format: z.enum(["auto", "sketch", "psd"]).default("auto"),
   framework: z.enum(["react", "vue", "html"]).default("react"),
-  maxSampleNodes: z.number().int().min(10).max(500).default(120)
+  maxSampleNodes: z.number().int().min(10).max(500).default(120),
+  nodeId: z.string().optional(),
+  detailLevel: z.enum(["summary", "raw"]).default("summary")
 });
 
 const listPagesAndNodesArgsSchema = z.object({
@@ -62,7 +64,21 @@ const getNodeContextArgsSchema = z.object({
   filePath: z.string().min(1, "filePath is required"),
   nodeId: z.string().min(1, "nodeId is required"),
   depth: z.number().int().min(1).max(5).default(2),
-  includeSiblings: z.boolean().default(true)
+  includeSiblings: z.boolean().default(true),
+  detailLevel: z.enum(["summary", "raw"]).default("summary")
+});
+
+const listVisibleTopLevelNodesArgsSchema = z.object({
+  filePath: z.string().min(1, "filePath is required"),
+  pageName: z.string().optional(),
+  rootNodeId: z.string().optional(),
+  reverseForLayerPanel: z.boolean().default(true)
+});
+
+const prepareNodeSelectionArgsSchema = z.object({
+  filePath: z.string().min(1, "filePath is required"),
+  pageName: z.string().optional(),
+  rootNodeId: z.string().optional()
 });
 
 function textResult(text: string): CallToolResult {
@@ -150,6 +166,7 @@ type CodegenContext = {
       confidence: number;
       reasoning: string;
     };
+    targetNodeContext?: unknown;
   };
   recommendedToolSequence: string[];
 };
@@ -158,9 +175,18 @@ type SketchLayerNode = {
   _class?: string;
   name?: string;
   do_objectID?: string;
+  isVisible?: boolean;
   frame?: { x?: number; y?: number; width?: number; height?: number };
   style?: Record<string, unknown>;
   layers?: SketchLayerNode[];
+  attributedString?: {
+    string?: string;
+    attributes?: Array<{ attributes?: Record<string, unknown> }>;
+  };
+  fixedRadius?: number;
+  cornerRadius?: number;
+  rotation?: number;
+  resizingConstraint?: number;
 };
 
 type SketchPageJson = {
@@ -195,6 +221,35 @@ type NodeCatalogItem = {
   path: string;
 };
 
+type VisibleTopLevelNode = {
+  id: string;
+  name: string;
+  nodeClass: string;
+  frame: SketchLayerNode["frame"] | null;
+  childCount: number;
+  sourceIndex: number;
+};
+
+type VisibleTopLevelNodesResult = {
+  fileName: string;
+  page: {
+    id: string;
+    name: string;
+  };
+  scope: string;
+  root: {
+    id: string | null;
+    name: string;
+    nodeClass: string;
+    frame: SketchLayerNode["frame"] | null;
+    childCount: number;
+  } | null;
+  hiddenTopLevelCount: number;
+  returned: number;
+  order: string;
+  nodes: VisibleTopLevelNode[];
+};
+
 const sketchCache = new Map<string, SketchCacheEntry>();
 
 async function ensureReadableFile(filePath: string): Promise<void> {
@@ -222,27 +277,97 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function compactColor(value: unknown): unknown {
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function round(value: number, digits = 3): number {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+function compactFrame(frame: SketchLayerNode["frame"] | null | undefined): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} | null {
+  if (!frame) {
+    return null;
+  }
+  return {
+    x: round(frame.x ?? 0),
+    y: round(frame.y ?? 0),
+    width: round(frame.width ?? 0),
+    height: round(frame.height ?? 0)
+  };
+}
+
+function offsetFrame(
+  frame: ReturnType<typeof compactFrame>,
+  offsetX: number,
+  offsetY: number
+): ReturnType<typeof compactFrame> {
+  if (!frame) {
+    return null;
+  }
+  return {
+    ...frame,
+    x: round(frame.x + offsetX),
+    y: round(frame.y + offsetY)
+  };
+}
+
+function relativeFrame(
+  frame: ReturnType<typeof compactFrame>,
+  rootFrame: ReturnType<typeof compactFrame>
+): ReturnType<typeof compactFrame> {
+  if (!frame || !rootFrame) {
+    return frame;
+  }
+  return {
+    ...frame,
+    x: round(frame.x - rootFrame.x),
+    y: round(frame.y - rootFrame.y)
+  };
+}
+
+function normalizeSketchColor(value: unknown): {
+  red: number;
+  green: number;
+  blue: number;
+  alpha: number;
+  hex: string;
+  rgba: string;
+} | unknown {
   if (!isRecord(value)) {
     return value;
   }
-  const red = value.red;
-  const green = value.green;
-  const blue = value.blue;
-  const alpha = value.alpha;
-  if (
-    typeof red === "number" &&
-    typeof green === "number" &&
-    typeof blue === "number"
-  ) {
-    return {
-      red,
-      green,
-      blue,
-      alpha: typeof alpha === "number" ? alpha : 1
-    };
+  const red = numberOrNull(value.red);
+  const green = numberOrNull(value.green);
+  const blue = numberOrNull(value.blue);
+  const alpha = numberOrNull(value.alpha) ?? 1;
+  if (red === null || green === null || blue === null) {
+    return value;
   }
-  return value;
+  const to255 = (channel: number) => Math.max(0, Math.min(255, Math.round(channel * 255)));
+  const r = to255(red);
+  const g = to255(green);
+  const b = to255(blue);
+  const a = Math.max(0, Math.min(1, alpha));
+  const toHex = (channel: number) => channel.toString(16).padStart(2, "0");
+  return {
+    red: round(red),
+    green: round(green),
+    blue: round(blue),
+    alpha: round(a),
+    hex: `#${toHex(r)}${toHex(g)}${toHex(b)}`,
+    rgba: `rgba(${r}, ${g}, ${b}, ${round(a)})`
+  };
+}
+
+function compactColor(value: unknown): unknown {
+  return normalizeSketchColor(value);
 }
 
 function compactStyle(style: unknown): unknown {
@@ -294,6 +419,85 @@ function compactStyle(style: unknown): unknown {
         }
       : null
   };
+}
+
+function extractTextContent(node: SketchLayerNode): string | null {
+  if (typeof node.attributedString?.string === "string") {
+    return node.attributedString.string;
+  }
+  return node._class === "text" && typeof node.name === "string" ? node.name : null;
+}
+
+function extractTypography(node: SketchLayerNode): unknown {
+  const firstRun = node.attributedString?.attributes?.[0]?.attributes;
+  if (!firstRun) {
+    return null;
+  }
+  const font = firstRun.MSAttributedStringFontAttribute;
+  const color = firstRun.MSAttributedStringColorAttribute;
+  const paragraphStyle = firstRun.paragraphStyle;
+  const fontAttrs = isRecord(font) && isRecord(font.attributes) ? font.attributes : {};
+  return {
+    fontName: typeof fontAttrs.name === "string" ? fontAttrs.name : null,
+    fontSize: numberOrNull(fontAttrs.size),
+    color: compactColor(color),
+    alignment: isRecord(paragraphStyle) ? paragraphStyle.alignment : null,
+    lineHeight:
+      isRecord(paragraphStyle) && typeof paragraphStyle.maximumLineHeight === "number"
+        ? paragraphStyle.maximumLineHeight
+        : null
+  };
+}
+
+function extractCornerRadius(node: SketchLayerNode): number | null {
+  return numberOrNull(node.fixedRadius) ?? numberOrNull(node.cornerRadius);
+}
+
+function fontWeightFromName(fontName: unknown): number | null {
+  if (typeof fontName !== "string") {
+    return null;
+  }
+  if (/semibold|medium/i.test(fontName)) {
+    return 600;
+  }
+  if (/bold/i.test(fontName)) {
+    return 700;
+  }
+  if (/regular/i.test(fontName)) {
+    return 400;
+  }
+  return null;
+}
+
+function cssFromNode(node: SketchLayerNode): Record<string, string | number> {
+  const css: Record<string, string | number> = {};
+  const fill = firstEnabledFillHex(node.style);
+  const radius = extractCornerRadius(node);
+  const typography = extractTypography(node);
+
+  if (fill) {
+    css.backgroundColor = fill;
+  }
+  if (radius !== null) {
+    css.borderRadius = radius;
+  }
+  if (isRecord(typography)) {
+    const color = typography.color;
+    if (isRecord(color) && typeof color.hex === "string") {
+      css.color = color.hex;
+    }
+    if (typeof typography.fontSize === "number") {
+      css.fontSize = typography.fontSize;
+    }
+    if (typeof typography.lineHeight === "number") {
+      css.lineHeight = `${typography.lineHeight}px`;
+    }
+    const fontWeight = fontWeightFromName(typography.fontName);
+    if (fontWeight) {
+      css.fontWeight = fontWeight;
+    }
+  }
+  return css;
 }
 
 function parseJsonEntry(zip: AdmZip, entryName: string): unknown {
@@ -559,6 +763,147 @@ function summarizeNodes(filePath: string, pageName?: string, maxSampleNodes = 12
   };
 }
 
+function nodeToVisibleTopLevelItem(node: SketchLayerNode, sourceIndex: number): VisibleTopLevelNode {
+  return {
+    id: node.do_objectID ?? "",
+    name: node.name ?? "",
+    nodeClass: node._class ?? "unknown",
+    frame: node.frame ?? null,
+    childCount: Array.isArray(node.layers) ? node.layers.length : 0,
+    sourceIndex
+  };
+}
+
+function findSketchNodeById(nodes: SketchLayerNode[] | undefined, nodeId: string): SketchLayerNode | null {
+  if (!Array.isArray(nodes)) {
+    return null;
+  }
+  for (const node of nodes) {
+    if (node.do_objectID === nodeId) {
+      return node;
+    }
+    const child = findSketchNodeById(node.layers, nodeId);
+    if (child) {
+      return child;
+    }
+  }
+  return null;
+}
+
+function listVisibleTopLevelNodes(
+  filePath: string,
+  pageName?: string,
+  rootNodeId?: string,
+  reverseForLayerPanel = true
+): VisibleTopLevelNodesResult {
+  const { zip, documentJson, metaJson } = loadSketch(filePath);
+  const pageRefs = Array.isArray(documentJson.pages) ? documentJson.pages : [];
+  const pages = pageRefs.map((pageRef) => {
+    const pageId = pageRef._ref?.replace("pages/", "").replace(".json", "") ?? "";
+    return {
+      pageRef,
+      pageId,
+      pageLabel: extractPageName(metaJson, pageId)
+    };
+  });
+
+  const selectedPage = pageName
+    ? pages.find((page) => page.pageLabel === pageName)
+    : pages[0];
+  if (!selectedPage?.pageRef._ref) {
+    throw new Error(pageName ? `Page not found: ${pageName}` : "No page found in Sketch file");
+  }
+
+  const pageJson = parseJsonEntry(zip, selectedPage.pageRef._ref) as SketchPageJson;
+  const pageLayers = Array.isArray(pageJson.layers) ? pageJson.layers : [];
+  let rootNode: SketchLayerNode | null = null;
+  let scope = "page";
+  let candidates = pageLayers;
+
+  if (rootNodeId) {
+    rootNode = findSketchNodeById(pageLayers, rootNodeId);
+    if (!rootNode) {
+      throw new Error(`Root node not found: ${rootNodeId}`);
+    }
+    candidates = Array.isArray(rootNode.layers) ? rootNode.layers : [];
+    scope = "rootNode";
+  } else {
+    const visiblePageLayers = pageLayers.filter((node) => node.isVisible !== false);
+    if (visiblePageLayers.length === 1 && Array.isArray(visiblePageLayers[0].layers)) {
+      rootNode = visiblePageLayers[0];
+      candidates = visiblePageLayers[0].layers ?? [];
+      scope = "singleVisiblePageRoot";
+    }
+  }
+
+  const sourceOrderNodes = candidates
+    .map((node, index) => ({ node, index }))
+    .filter(({ node }) => node.isVisible !== false && node.do_objectID)
+    .map(({ node, index }) => nodeToVisibleTopLevelItem(node, index));
+  const nodes = reverseForLayerPanel ? [...sourceOrderNodes].reverse() : sourceOrderNodes;
+
+  return {
+    fileName: path.basename(filePath),
+    page: {
+      id: selectedPage.pageId,
+      name: selectedPage.pageLabel
+    },
+    scope,
+    root: rootNode
+      ? {
+          id: rootNode.do_objectID ?? null,
+          name: rootNode.name ?? "",
+          nodeClass: rootNode._class ?? "unknown",
+          frame: rootNode.frame ?? null,
+          childCount: Array.isArray(rootNode.layers) ? rootNode.layers.length : 0
+        }
+      : null,
+    hiddenTopLevelCount: candidates.filter((node) => node.isVisible === false).length,
+    returned: nodes.length,
+    order: reverseForLayerPanel ? "layer-panel" : "source",
+    nodes
+  };
+}
+
+function prepareNodeSelection(
+  filePath: string,
+  pageName?: string,
+  rootNodeId?: string
+): unknown {
+  const result = listVisibleTopLevelNodes(filePath, pageName, rootNodeId, true);
+  return {
+    ...result,
+    selectionPrompt: "请选择一个第一层可见节点作为本次要实现的区域。",
+    selectionOptions: result.nodes.map((node) => ({
+      id: node.id,
+      label: node.name || node.nodeClass,
+      description: `${node.nodeClass} · children=${node.childCount}` +
+        (node.frame
+          ? ` · ${node.frame.width}x${node.frame.height} @ (${node.frame.x}, ${node.frame.y})`
+          : "")
+    })),
+    nextStepAfterUserSelection: {
+      tool: "render_node_preview",
+      reason: "导出用户选择节点的截图，必须让用户二次确认选区正确后再读取深层上下文。",
+      argumentsTemplate: {
+        filePath,
+        nodeId: "<selected selectionOptions.id>",
+        outputDir: path.resolve(process.cwd(), "tmp", "previews")
+      }
+    },
+    nextStepAfterPreviewConfirmed: {
+      tool: "get_node_context",
+      reason: "用户确认截图无误后，再读取该节点局部结构用于生成代码。",
+      argumentsTemplate: {
+        filePath,
+        nodeId: "<selected selectionOptions.id>",
+        depth: 2,
+        includeSiblings: true
+      }
+    }
+  };
+}
+
 function listPagesAndNodes(
   filePath: string,
   pageName?: string,
@@ -628,11 +973,80 @@ function listPagesAndNodes(
   };
 }
 
+function summarizeLayout(
+  node: SketchLayerNode,
+  targetAbsoluteFrame: ReturnType<typeof compactFrame>
+): unknown {
+  const children = Array.isArray(node.layers)
+    ? node.layers.filter((child) => child.isVisible !== false && child.do_objectID)
+    : [];
+  const items = children
+    .map((child) => {
+      const childFrame = compactFrame(child.frame);
+      const absoluteFrame = targetAbsoluteFrame
+        ? offsetFrame(childFrame, targetAbsoluteFrame.x, targetAbsoluteFrame.y)
+        : childFrame;
+      return {
+        id: child.do_objectID ?? "",
+        name: child.name ?? "",
+        class: child._class ?? "unknown",
+        frame: childFrame,
+        absoluteFrame,
+        primaryFill: firstEnabledFillHex(child.style),
+        childCount: Array.isArray(child.layers) ? child.layers.length : 0
+      };
+    })
+    .filter((item) => item.frame);
+
+  const sortedByX = [...items].sort((a, b) => (a.frame?.x ?? 0) - (b.frame?.x ?? 0));
+  const sortedByY = [...items].sort((a, b) => (a.frame?.y ?? 0) - (b.frame?.y ?? 0));
+  const sameRow =
+    sortedByY.length > 1 &&
+    Math.max(...sortedByY.map((item) => item.frame?.y ?? 0)) -
+      Math.min(...sortedByY.map((item) => item.frame?.y ?? 0)) <=
+      4;
+  const sameColumn =
+    sortedByX.length > 1 &&
+    Math.max(...sortedByX.map((item) => item.frame?.x ?? 0)) -
+      Math.min(...sortedByX.map((item) => item.frame?.x ?? 0)) <=
+      4;
+
+  const direction = sameRow ? "row" : sameColumn ? "column" : "mixed";
+  const ordered = direction === "row" ? sortedByX : sortedByY;
+  const gaps = ordered.slice(1).map((item, index) => {
+    const prev = ordered[index];
+    if (direction === "row") {
+      return round((item.frame?.x ?? 0) - ((prev.frame?.x ?? 0) + (prev.frame?.width ?? 0)));
+    }
+    return round((item.frame?.y ?? 0) - ((prev.frame?.y ?? 0) + (prev.frame?.height ?? 0)));
+  });
+
+  return {
+    directVisibleChildCount: items.length,
+    inferredDirection: direction,
+    gaps,
+    children: ordered.slice(0, 24)
+  };
+}
+
+function firstEnabledFillHex(style: unknown): string | null {
+  if (!isRecord(style) || !Array.isArray(style.fills)) {
+    return null;
+  }
+  const fill = style.fills.find((item) => isRecord(item) && item.isEnabled !== false);
+  if (!isRecord(fill)) {
+    return null;
+  }
+  const color = compactColor(fill.color);
+  return isRecord(color) && typeof color.hex === "string" ? color.hex : null;
+}
+
 function getNodeContext(
   filePath: string,
   nodeId: string,
   depth = 2,
-  includeSiblings = true
+  includeSiblings = true,
+  detailLevel: "summary" | "raw" = "summary"
 ): unknown {
   const { zip, documentJson, metaJson } = loadSketch(filePath);
   const pageRefs = Array.isArray(documentJson.pages) ? documentJson.pages : [];
@@ -642,19 +1056,59 @@ function getNodeContext(
   let siblingNodes: SketchLayerNode[] = [];
   const maxChildrenPerNode = 80;
 
-  function prune(node: SketchLayerNode, remainDepth: number): unknown {
+  function absoluteFrameForChain(chain: SketchLayerNode[], node: SketchLayerNode): ReturnType<typeof compactFrame> {
+    let x = 0;
+    let y = 0;
+    for (const item of [...chain, node]) {
+      x += item.frame?.x ?? 0;
+      y += item.frame?.y ?? 0;
+    }
+    const pageRoot = chain[0]?.frame;
+    x -= pageRoot?.x ?? 0;
+    y -= pageRoot?.y ?? 0;
+    const frame = compactFrame(node.frame);
+    return frame ? { ...frame, x: round(x), y: round(y) } : null;
+  }
+
+  function prune(
+    node: SketchLayerNode,
+    remainDepth: number,
+    absoluteParentX: number,
+    absoluteParentY: number,
+    targetAbsoluteFrame: ReturnType<typeof compactFrame>
+  ): unknown {
     const children = Array.isArray(node.layers) ? node.layers : [];
+    const frame = compactFrame(node.frame);
+    const absoluteFrame = offsetFrame(frame, absoluteParentX, absoluteParentY);
     return {
       id: node.do_objectID ?? null,
       name: node.name ?? "",
       class: node._class ?? "unknown",
-      frame: node.frame ?? null,
+      frame,
+      absoluteFrame,
+      relativeFrame: relativeFrame(absoluteFrame, targetAbsoluteFrame),
+      text: extractTextContent(node),
+      typography: extractTypography(node),
+      css: cssFromNode(node),
+      cornerRadius: extractCornerRadius(node),
+      rotation: numberOrNull(node.rotation),
+      resizingConstraint: numberOrNull(node.resizingConstraint),
       style: compactStyle(node.style),
       childCount: children.length,
       childrenTruncated: children.length > maxChildrenPerNode,
       children:
         remainDepth > 0
-          ? children.slice(0, maxChildrenPerNode).map((child) => prune(child, remainDepth - 1))
+          ? children
+              .slice(0, maxChildrenPerNode)
+              .map((child) =>
+                prune(
+                  child,
+                  remainDepth - 1,
+                  absoluteFrame?.x ?? absoluteParentX,
+                  absoluteFrame?.y ?? absoluteParentY,
+                  targetAbsoluteFrame
+                )
+              )
           : []
     };
   }
@@ -690,7 +1144,9 @@ function getNodeContext(
     throw new Error(`Node not found: ${nodeId}`);
   }
 
+  const targetNode = foundNode as SketchLayerNode;
   const parentPath = parentChain.map((n) => n.name ?? n._class ?? "unknown");
+  const targetAbsoluteFrame = absoluteFrameForChain(parentChain, targetNode);
   const siblings = includeSiblings
     ? siblingNodes
         .filter((n) => n.do_objectID && n.do_objectID !== nodeId)
@@ -698,7 +1154,9 @@ function getNodeContext(
         .map((n) => ({
           id: n.do_objectID ?? "",
           name: n.name ?? "",
-          class: n._class ?? "unknown"
+          class: n._class ?? "unknown",
+          frame: compactFrame(n.frame),
+          primaryFill: firstEnabledFillHex(n.style)
         }))
     : [];
 
@@ -713,7 +1171,17 @@ function getNodeContext(
       class: n._class ?? "unknown"
     })),
     siblings,
-    node: prune(foundNode, depth)
+    layoutSummary: summarizeLayout(targetNode, targetAbsoluteFrame),
+    node:
+      detailLevel === "raw"
+        ? targetNode
+        : prune(
+            targetNode,
+            depth,
+            (targetAbsoluteFrame?.x ?? 0) - (targetNode.frame?.x ?? 0),
+            (targetAbsoluteFrame?.y ?? 0) - (targetNode.frame?.y ?? 0),
+            targetAbsoluteFrame
+          )
   };
 }
 
@@ -990,15 +1458,22 @@ async function createCodegenContext(
   filePath: string,
   format: "auto" | "sketch" | "psd",
   framework: "react" | "vue" | "html",
-  maxSampleNodes = 120
+  maxSampleNodes = 120,
+  nodeId?: string,
+  detailLevel: "summary" | "raw" = "summary"
 ): Promise<CodegenContext> {
   const ir = await createDesignIr(filePath, format, maxSampleNodes);
   const layoutHints = inferLayoutHintsFromClasses(ir.structure.classTop);
+  const targetNodeContext =
+    nodeId && ir.sourceFormat === "sketch"
+      ? getNodeContext(filePath, nodeId, detailLevel === "raw" ? 3 : 2, false, detailLevel)
+      : undefined;
 
   const baseConstraints = [
     "Prefer semantic structure over absolute positioning when possible.",
     "Keep typography and color tokens consistent with design tokens.",
-    "Use visual preview for final pixel-level verification."
+    "Use visual preview for final pixel-level verification.",
+    "When targetNodeContext is present, use its absoluteFrame, layoutSummary, fills, borders, typography and spacing as the source of truth."
   ];
 
   const frameworkHints: Record<"react" | "vue" | "html", string[]> = {
@@ -1034,7 +1509,8 @@ async function createCodegenContext(
         classTop: ir.structure.classTop,
         sampleNodes: ir.structure.sampleNodes
       },
-      layoutHints
+      layoutHints,
+      targetNodeContext
     },
     recommendedToolSequence: [
       "1) get_design_ir",
@@ -1100,6 +1576,15 @@ async function main(): Promise<void> {
               maxSampleNodes: {
                 type: "number",
                 description: "Cap sample named nodes in response (10-500)"
+              },
+              nodeId: {
+                type: "string",
+                description: "Optional Sketch node id for localized codegen context"
+              },
+              detailLevel: {
+                type: "string",
+                enum: ["summary", "raw"],
+                description: "summary returns agent-friendly normalized context; raw includes original node JSON"
               }
             },
             required: ["filePath"]
@@ -1221,6 +1706,58 @@ async function main(): Promise<void> {
           }
         },
         {
+          name: "list_visible_top_level_nodes",
+          description:
+            "List first-level visible Sketch nodes for choosing what to implement first",
+          inputSchema: {
+            type: "object",
+            properties: {
+              filePath: {
+                type: "string",
+                description: "Absolute path to a .sketch file"
+              },
+              pageName: {
+                type: "string",
+                description: "Optional exact page name; defaults to first page"
+              },
+              rootNodeId: {
+                type: "string",
+                description:
+                  "Optional root node id; defaults to the single visible page root when available"
+              },
+              reverseForLayerPanel: {
+                type: "boolean",
+                description: "Return nodes in Sketch left layer panel order"
+              }
+            },
+            required: ["filePath"]
+          }
+        },
+        {
+          name: "prepare_node_selection",
+          description:
+            "Prepare first-step node selection options and required screenshot confirmation workflow",
+          inputSchema: {
+            type: "object",
+            properties: {
+              filePath: {
+                type: "string",
+                description: "Absolute path to a .sketch file"
+              },
+              pageName: {
+                type: "string",
+                description: "Optional exact page name; defaults to first page"
+              },
+              rootNodeId: {
+                type: "string",
+                description:
+                  "Optional root node id; defaults to the single visible page root when available"
+              }
+            },
+            required: ["filePath"]
+          }
+        },
+        {
           name: "get_node_context",
           description: "Get target Sketch node subtree and neighborhood by nodeId",
           inputSchema: {
@@ -1241,6 +1778,11 @@ async function main(): Promise<void> {
               includeSiblings: {
                 type: "boolean",
                 description: "Whether to include sibling list for context"
+              },
+              detailLevel: {
+                type: "string",
+                enum: ["summary", "raw"],
+                description: "summary returns agent-friendly normalized context; raw includes original node JSON"
               }
             },
             required: ["filePath", "nodeId"]
@@ -1372,11 +1914,18 @@ async function main(): Promise<void> {
           `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join(", ")}`
         );
       }
-      const { filePath, format, framework, maxSampleNodes } = parsed.data;
+      const { filePath, format, framework, maxSampleNodes, nodeId, detailLevel } = parsed.data;
 
       try {
         await ensureReadableFile(filePath);
-        const context = await createCodegenContext(filePath, format, framework, maxSampleNodes);
+        const context = await createCodegenContext(
+          filePath,
+          format,
+          framework,
+          maxSampleNodes,
+          nodeId,
+          detailLevel
+        );
         return textResult(JSON.stringify(context, null, 2));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1405,6 +1954,53 @@ async function main(): Promise<void> {
       }
     }
 
+    if (name === "list_visible_top_level_nodes") {
+      const parsed = listVisibleTopLevelNodesArgsSchema.safeParse(args ?? {});
+      if (!parsed.success) {
+        return textResult(
+          `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join(", ")}`
+        );
+      }
+      const { filePath, pageName, rootNodeId, reverseForLayerPanel } = parsed.data;
+      if (!filePath.toLowerCase().endsWith(".sketch")) {
+        return textResult("filePath must point to a .sketch file");
+      }
+      try {
+        await ensureReadableFile(filePath);
+        const result = listVisibleTopLevelNodes(
+          filePath,
+          pageName,
+          rootNodeId,
+          reverseForLayerPanel
+        );
+        return textResult(JSON.stringify(result, null, 2));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return textResult(`list_visible_top_level_nodes failed: ${message}`);
+      }
+    }
+
+    if (name === "prepare_node_selection") {
+      const parsed = prepareNodeSelectionArgsSchema.safeParse(args ?? {});
+      if (!parsed.success) {
+        return textResult(
+          `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join(", ")}`
+        );
+      }
+      const { filePath, pageName, rootNodeId } = parsed.data;
+      if (!filePath.toLowerCase().endsWith(".sketch")) {
+        return textResult("filePath must point to a .sketch file");
+      }
+      try {
+        await ensureReadableFile(filePath);
+        const result = prepareNodeSelection(filePath, pageName, rootNodeId);
+        return textResult(JSON.stringify(result, null, 2));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return textResult(`prepare_node_selection failed: ${message}`);
+      }
+    }
+
     if (name === "get_node_context") {
       const parsed = getNodeContextArgsSchema.safeParse(args ?? {});
       if (!parsed.success) {
@@ -1412,13 +2008,13 @@ async function main(): Promise<void> {
           `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join(", ")}`
         );
       }
-      const { filePath, nodeId, depth, includeSiblings } = parsed.data;
+      const { filePath, nodeId, depth, includeSiblings, detailLevel } = parsed.data;
       if (!filePath.toLowerCase().endsWith(".sketch")) {
         return textResult("filePath must point to a .sketch file");
       }
       try {
         await ensureReadableFile(filePath);
-        const result = getNodeContext(filePath, nodeId, depth, includeSiblings);
+        const result = getNodeContext(filePath, nodeId, depth, includeSiblings, detailLevel);
         return textResult(JSON.stringify(result, null, 2));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
