@@ -14,6 +14,10 @@ import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import {
+  assertResolvedPathUnderDirectory,
+  safePreviewFilenameNodePart
+} from "./safe-output-path.js";
 import { z } from "zod";
 
 const execFileAsync = promisify(execFile);
@@ -539,8 +543,12 @@ async function renderSketchPreview(
         const after = await readdir(outputDir);
         const created = after.find((name) => !before.has(name));
         if (created) {
+          const outputPath = assertResolvedPathUnderDirectory(
+            outputDir,
+            path.resolve(outputDir, created)
+          );
           return {
-            outputPath: path.resolve(outputDir, created),
+            outputPath,
             sourceEntry: `sketchtool:${nodeId}`,
             note: "Exported node preview with sketchtool."
           };
@@ -573,9 +581,12 @@ async function renderSketchPreview(
   const ext = path.extname(preferred.entryName) || ".png";
   const stamp = Date.now();
   const baseName = path.basename(filePath, ".sketch");
-  const fileName = `${baseName}-${nodeId ?? "document-preview"}-${stamp}${ext}`;
+  const fileName = `${baseName}-${safePreviewFilenameNodePart(nodeId)}-${stamp}${ext}`;
 
-  const targetPath = path.resolve(outputDir, fileName);
+  const targetPath = assertResolvedPathUnderDirectory(
+    outputDir,
+    path.resolve(outputDir, fileName)
+  );
   const data = preferred.getData();
   await writeFile(targetPath, data);
 
