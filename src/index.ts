@@ -13,6 +13,7 @@ import { access } from "node:fs/promises";
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
 
@@ -25,7 +26,9 @@ const parseSketchArgsSchema = z.object({
 const getNodesSummaryArgsSchema = z.object({
   filePath: z.string().min(1, "filePath is required"),
   pageName: z.string().optional(),
-  maxSampleNodes: z.number().int().min(10).max(500).default(120)
+  maxSampleNodes: z.number().int().min(10).max(500).default(120),
+  nodeId: z.string().optional(),
+  detailLevel: z.enum(["summary", "raw"]).default("summary")
 });
 
 const renderNodePreviewArgsSchema = z.object({
@@ -710,7 +713,109 @@ function createSketchSummary(filePath: string): SketchSummary {
   };
 }
 
-function summarizeNodes(filePath: string, pageName?: string, maxSampleNodes = 120): unknown {
+function findSketchNodeById(nodes: SketchLayerNode[] | undefined, nodeId: string): SketchLayerNode | null {
+  if (!Array.isArray(nodes)) {
+    return null;
+  }
+  for (const node of nodes) {
+    if (node.do_objectID === nodeId) {
+      return node;
+    }
+    const child = findSketchNodeById(node.layers, nodeId);
+    if (child) {
+      return child;
+    }
+  }
+  return null;
+}
+
+function findSketchNodeByIdInFile(
+  filePath: string,
+  nodeId: string,
+  pageName?: string
+): { pageLabel: string; node: SketchLayerNode } {
+  const { zip, documentJson, metaJson } = loadSketch(filePath);
+  const pageRefs = Array.isArray(documentJson.pages) ? documentJson.pages : [];
+
+  for (const pageRef of pageRefs) {
+    if (!pageRef?._ref) {
+      continue;
+    }
+    const pageId = pageRef._ref.replace("pages/", "").replace(".json", "");
+    const pageLabel = extractPageName(metaJson, pageId);
+    if (pageName && pageLabel !== pageName) {
+      continue;
+    }
+    const pageJson = parseJsonEntry(zip, pageRef._ref) as SketchPageJson;
+    const found = findSketchNodeById(pageJson.layers, nodeId);
+    if (found) {
+      return { pageLabel, node: found };
+    }
+  }
+
+  throw new Error(`Node not found: ${nodeId}`);
+}
+
+function summarizeNodes(
+  filePath: string,
+  pageName?: string,
+  maxSampleNodes = 120,
+  nodeId?: string,
+  detailLevel: "summary" | "raw" = "summary"
+): unknown {
+  if (nodeId) {
+    const { pageLabel, node } = findSketchNodeByIdInFile(filePath, nodeId, pageName);
+    const classHistogram: Record<string, number> = {};
+    const sampleNodes: Array<{ page: string; class: string; name: string }> = [];
+    let totalNodes = 0;
+
+    function walk(nodes: SketchLayerNode[] | undefined, pageLbl: string): void {
+      if (!Array.isArray(nodes)) {
+        return;
+      }
+      for (const n of nodes) {
+        const nc = n._class ?? "unknown";
+        const nn = n.name ?? "";
+        totalNodes += 1;
+        classHistogram[nc] = (classHistogram[nc] ?? 0) + 1;
+        if (sampleNodes.length < maxSampleNodes && nn.trim().length > 0) {
+          sampleNodes.push({ page: pageLbl, class: nc, name: nn });
+        }
+        walk(n.layers, pageLbl);
+      }
+    }
+
+    const rootClass = node._class ?? "unknown";
+    const rootName = node.name ?? "";
+    totalNodes += 1;
+    classHistogram[rootClass] = (classHistogram[rootClass] ?? 0) + 1;
+    if (sampleNodes.length < maxSampleNodes && rootName.trim().length > 0) {
+      sampleNodes.push({ page: pageLabel, class: rootClass, name: rootName });
+    }
+    walk(node.layers, pageLabel);
+
+    const classTop = Object.entries(classHistogram)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 20)
+      .map(([nClass, count]) => ({ nodeClass: nClass, count }));
+
+    const base = {
+      fileName: path.basename(filePath),
+      pageFilter: pageName ?? pageLabel,
+      scope: "subtree" as const,
+      rootNodeId: node.do_objectID ?? null,
+      includedPages: 1,
+      totalNodes,
+      classTop,
+      sampleNodes
+    };
+
+    if (detailLevel === "raw") {
+      return { ...base, rawNode: node };
+    }
+    return base;
+  }
+
   const { zip, documentJson, metaJson } = loadSketch(filePath);
   const pageRefs = Array.isArray(documentJson.pages) ? documentJson.pages : [];
   const classHistogram: Record<string, number> = {};
@@ -718,7 +823,7 @@ function summarizeNodes(filePath: string, pageName?: string, maxSampleNodes = 12
   let totalNodes = 0;
   let includedPages = 0;
 
-  function walk(nodes: SketchLayerNode[] | undefined, pageLabel: string): void {
+  function walk(nodes: SketchLayerNode[] | undefined, pageLbl: string): void {
     if (!Array.isArray(nodes)) {
       return;
     }
@@ -728,9 +833,9 @@ function summarizeNodes(filePath: string, pageName?: string, maxSampleNodes = 12
       totalNodes += 1;
       classHistogram[nodeClass] = (classHistogram[nodeClass] ?? 0) + 1;
       if (sampleNodes.length < maxSampleNodes && nodeName.trim().length > 0) {
-        sampleNodes.push({ page: pageLabel, class: nodeClass, name: nodeName });
+        sampleNodes.push({ page: pageLbl, class: nodeClass, name: nodeName });
       }
-      walk(node.layers, pageLabel);
+      walk(node.layers, pageLbl);
     }
   }
 
@@ -751,7 +856,7 @@ function summarizeNodes(filePath: string, pageName?: string, maxSampleNodes = 12
   const classTop = Object.entries(classHistogram)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 20)
-    .map(([nodeClass, count]) => ({ nodeClass, count }));
+    .map(([nClass, count]) => ({ nodeClass: nClass, count }));
 
   return {
     fileName: path.basename(filePath),
@@ -772,22 +877,6 @@ function nodeToVisibleTopLevelItem(node: SketchLayerNode, sourceIndex: number): 
     childCount: Array.isArray(node.layers) ? node.layers.length : 0,
     sourceIndex
   };
-}
-
-function findSketchNodeById(nodes: SketchLayerNode[] | undefined, nodeId: string): SketchLayerNode | null {
-  if (!Array.isArray(nodes)) {
-    return null;
-  }
-  for (const node of nodes) {
-    if (node.do_objectID === nodeId) {
-      return node;
-    }
-    const child = findSketchNodeById(node.layers, nodeId);
-    if (child) {
-      return child;
-    }
-  }
-  return null;
 }
 
 function listVisibleTopLevelNodes(
@@ -1579,12 +1668,14 @@ async function main(): Promise<void> {
               },
               nodeId: {
                 type: "string",
-                description: "Optional Sketch node id for localized codegen context"
+                description:
+                  "Optional Sketch node id; when set, class histogram and named samples cover only that node's subtree"
               },
               detailLevel: {
                 type: "string",
                 enum: ["summary", "raw"],
-                description: "summary returns agent-friendly normalized context; raw includes original node JSON"
+                description:
+                  "summary returns subtree statistics; raw additionally includes rawNode (full Sketch JSON for the subtree root)"
               }
             },
             required: ["filePath"]
@@ -1674,6 +1765,17 @@ async function main(): Promise<void> {
               maxSampleNodes: {
                 type: "number",
                 description: "Cap sample named nodes in response (10-500)"
+              },
+              nodeId: {
+                type: "string",
+                description:
+                  "Optional Sketch node id; when set, design.targetNodeContext is populated for codegen (Sketch only)"
+              },
+              detailLevel: {
+                type: "string",
+                enum: ["summary", "raw"],
+                description:
+                  "summary vs raw Sketch node context embedded in design.targetNodeContext (Sketch + nodeId only)"
               }
             },
             required: ["filePath"]
@@ -1829,14 +1931,14 @@ async function main(): Promise<void> {
           `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join(", ")}`
         );
       }
-      const { filePath, pageName, maxSampleNodes } = parsed.data;
+      const { filePath, pageName, maxSampleNodes, nodeId, detailLevel } = parsed.data;
       if (!filePath.toLowerCase().endsWith(".sketch")) {
         return textResult("filePath must point to a .sketch file");
       }
 
       try {
         await ensureReadableFile(filePath);
-        const summary = summarizeNodes(filePath, pageName, maxSampleNodes);
+        const summary = summarizeNodes(filePath, pageName, maxSampleNodes, nodeId, detailLevel);
         return textResult(JSON.stringify(summary, null, 2));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2029,7 +2131,15 @@ async function main(): Promise<void> {
   await server.connect(transport);
 }
 
-main().catch((error) => {
-  console.error("[design-mcp-server] fatal:", error);
-  process.exit(1);
-});
+export { summarizeNodes };
+
+const entryHref =
+  typeof process.argv[1] === "string"
+    ? pathToFileURL(path.resolve(process.argv[1])).href
+    : "";
+if (entryHref && import.meta.url === entryHref) {
+  main().catch((error) => {
+    console.error("[design-mcp-server] fatal:", error);
+    process.exit(1);
+  });
+}
