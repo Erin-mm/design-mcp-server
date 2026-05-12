@@ -15,6 +15,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { canvasXYFromParentRelativeChain } from "./sketch-canvas-position.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1057,15 +1058,7 @@ function getNodeContext(
   const maxChildrenPerNode = 80;
 
   function absoluteFrameForChain(chain: SketchLayerNode[], node: SketchLayerNode): ReturnType<typeof compactFrame> {
-    let x = 0;
-    let y = 0;
-    for (const item of [...chain, node]) {
-      x += item.frame?.x ?? 0;
-      y += item.frame?.y ?? 0;
-    }
-    const pageRoot = chain[0]?.frame;
-    x -= pageRoot?.x ?? 0;
-    y -= pageRoot?.y ?? 0;
+    const { x, y } = canvasXYFromParentRelativeChain(chain, node);
     const frame = compactFrame(node.frame);
     return frame ? { ...frame, x: round(x), y: round(y) } : null;
   }
