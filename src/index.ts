@@ -1576,15 +1576,6 @@ async function main(): Promise<void> {
               maxSampleNodes: {
                 type: "number",
                 description: "Cap sample named nodes in response (10-500)"
-              },
-              nodeId: {
-                type: "string",
-                description: "Optional Sketch node id for localized codegen context"
-              },
-              detailLevel: {
-                type: "string",
-                enum: ["summary", "raw"],
-                description: "summary returns agent-friendly normalized context; raw includes original node JSON"
               }
             },
             required: ["filePath"]
@@ -1674,6 +1665,17 @@ async function main(): Promise<void> {
               maxSampleNodes: {
                 type: "number",
                 description: "Cap sample named nodes in response (10-500)"
+              },
+              nodeId: {
+                type: "string",
+                description:
+                  "Optional Sketch layer do_objectID; when set, includes targetNodeContext for that subtree"
+              },
+              detailLevel: {
+                type: "string",
+                enum: ["summary", "raw"],
+                description:
+                  "summary returns normalized node context; raw includes original Sketch node JSON (Sketch only)"
               }
             },
             required: ["filePath"]
