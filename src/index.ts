@@ -810,11 +810,12 @@ function listVisibleTopLevelNodes(
   const selectedPage = pageName
     ? pages.find((page) => page.pageLabel === pageName)
     : pages[0];
-  if (!selectedPage?.pageRef._ref) {
+  const selectedPageRef = selectedPage?.pageRef?._ref;
+  if (!selectedPageRef) {
     throw new Error(pageName ? `Page not found: ${pageName}` : "No page found in Sketch file");
   }
 
-  const pageJson = parseJsonEntry(zip, selectedPage.pageRef._ref) as SketchPageJson;
+  const pageJson = parseJsonEntry(zip, selectedPageRef) as SketchPageJson;
   const pageLayers = Array.isArray(pageJson.layers) ? pageJson.layers : [];
   let rootNode: SketchLayerNode | null = null;
   let scope = "page";
@@ -1576,15 +1577,6 @@ async function main(): Promise<void> {
               maxSampleNodes: {
                 type: "number",
                 description: "Cap sample named nodes in response (10-500)"
-              },
-              nodeId: {
-                type: "string",
-                description: "Optional Sketch node id for localized codegen context"
-              },
-              detailLevel: {
-                type: "string",
-                enum: ["summary", "raw"],
-                description: "summary returns agent-friendly normalized context; raw includes original node JSON"
               }
             },
             required: ["filePath"]
@@ -1674,6 +1666,17 @@ async function main(): Promise<void> {
               maxSampleNodes: {
                 type: "number",
                 description: "Cap sample named nodes in response (10-500)"
+              },
+              nodeId: {
+                type: "string",
+                description:
+                  "Optional Sketch layer do_objectID; when set, design.targetNodeContext is included for focused codegen"
+              },
+              detailLevel: {
+                type: "string",
+                enum: ["summary", "raw"],
+                description:
+                  "With nodeId on Sketch files: summary returns normalized subtree; raw embeds the original layer JSON"
               }
             },
             required: ["filePath"]
