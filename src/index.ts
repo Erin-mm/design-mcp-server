@@ -25,7 +25,9 @@ const parseSketchArgsSchema = z.object({
 const getNodesSummaryArgsSchema = z.object({
   filePath: z.string().min(1, "filePath is required"),
   pageName: z.string().optional(),
-  maxSampleNodes: z.number().int().min(10).max(500).default(120)
+  maxSampleNodes: z.number().int().min(10).max(500).default(120),
+  nodeId: z.string().optional(),
+  detailLevel: z.enum(["summary", "raw"]).default("summary")
 });
 
 const renderNodePreviewArgsSchema = z.object({
@@ -1674,6 +1676,16 @@ async function main(): Promise<void> {
               maxSampleNodes: {
                 type: "number",
                 description: "Cap sample named nodes in response (10-500)"
+              },
+              nodeId: {
+                type: "string",
+                description:
+                  "Optional Sketch node id; when set (Sketch only), response includes targetNodeContext"
+              },
+              detailLevel: {
+                type: "string",
+                enum: ["summary", "raw"],
+                description: "Applies to targetNodeContext when nodeId is set"
               }
             },
             required: ["filePath"]
@@ -1829,15 +1841,30 @@ async function main(): Promise<void> {
           `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join(", ")}`
         );
       }
-      const { filePath, pageName, maxSampleNodes } = parsed.data;
+      const { filePath, pageName, maxSampleNodes, nodeId, detailLevel } = parsed.data;
       if (!filePath.toLowerCase().endsWith(".sketch")) {
         return textResult("filePath must point to a .sketch file");
       }
 
       try {
         await ensureReadableFile(filePath);
-        const summary = summarizeNodes(filePath, pageName, maxSampleNodes);
-        return textResult(JSON.stringify(summary, null, 2));
+        const summary = summarizeNodes(filePath, pageName, maxSampleNodes) as Record<
+          string,
+          unknown
+        >;
+        if (!nodeId) {
+          return textResult(JSON.stringify(summary, null, 2));
+        }
+        const targetNodeContext = getNodeContext(
+          filePath,
+          nodeId,
+          detailLevel === "raw" ? 3 : 2,
+          true,
+          detailLevel
+        );
+        return textResult(
+          JSON.stringify({ ...summary, targetNodeContext }, null, 2)
+        );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return textResult(`get_nodes_summary failed: ${message}`);
