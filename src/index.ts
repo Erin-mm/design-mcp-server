@@ -15,6 +15,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { safeFilenameSegment } from "./safe-filename.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -573,7 +574,7 @@ async function renderSketchPreview(
   const ext = path.extname(preferred.entryName) || ".png";
   const stamp = Date.now();
   const baseName = path.basename(filePath, ".sketch");
-  const fileName = `${baseName}-${nodeId ?? "document-preview"}-${stamp}${ext}`;
+  const fileName = `${baseName}-${safeFilenameSegment(nodeId ?? "document-preview")}-${stamp}${ext}`;
 
   const targetPath = path.resolve(outputDir, fileName);
   const data = preferred.getData();
