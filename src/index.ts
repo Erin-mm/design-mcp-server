@@ -808,8 +808,8 @@ function listVisibleTopLevelNodes(
   });
 
   const selectedPage = pageName
-    ? pages.find((page) => page.pageLabel === pageName)
-    : pages[0];
+    ? pages.find((page) => page.pageLabel === pageName && page.pageRef?._ref)
+    : pages.find((page) => page.pageRef?._ref) ?? pages[0];
   if (!selectedPage?.pageRef._ref) {
     throw new Error(pageName ? `Page not found: ${pageName}` : "No page found in Sketch file");
   }
@@ -1576,15 +1576,6 @@ async function main(): Promise<void> {
               maxSampleNodes: {
                 type: "number",
                 description: "Cap sample named nodes in response (10-500)"
-              },
-              nodeId: {
-                type: "string",
-                description: "Optional Sketch node id for localized codegen context"
-              },
-              detailLevel: {
-                type: "string",
-                enum: ["summary", "raw"],
-                description: "summary returns agent-friendly normalized context; raw includes original node JSON"
               }
             },
             required: ["filePath"]
@@ -1674,6 +1665,17 @@ async function main(): Promise<void> {
               maxSampleNodes: {
                 type: "number",
                 description: "Cap sample named nodes in response (10-500)"
+              },
+              nodeId: {
+                type: "string",
+                description:
+                  "Optional Sketch layer do_objectID; when set on .sketch files, includes design.targetNodeContext for localized codegen"
+              },
+              detailLevel: {
+                type: "string",
+                enum: ["summary", "raw"],
+                description:
+                  "With nodeId: summary returns normalized subtree context; raw includes original Sketch JSON for that node"
               }
             },
             required: ["filePath"]
