@@ -16,6 +16,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 
+import { assertResolvedFileWithinDirectory } from "./assertResolvedFileWithinDirectory.js";
+
 const execFileAsync = promisify(execFile);
 
 const parseSketchArgsSchema = z.object({
@@ -539,11 +541,18 @@ async function renderSketchPreview(
         const after = await readdir(outputDir);
         const created = after.find((name) => !before.has(name));
         if (created) {
-          return {
-            outputPath: path.resolve(outputDir, created),
-            sourceEntry: `sketchtool:${nodeId}`,
-            note: "Exported node preview with sketchtool."
-          };
+          const outputPath = path.resolve(outputDir, created);
+          try {
+            assertResolvedFileWithinDirectory(outputDir, outputPath);
+            return {
+              outputPath,
+              sourceEntry: `sketchtool:${nodeId}`,
+              note: "Exported node preview with sketchtool."
+            };
+          } catch {
+            nodeExportFailureNote =
+              "sketchtool produced a file path outside the output directory; falling back to archive preview.";
+          }
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -576,6 +585,7 @@ async function renderSketchPreview(
   const fileName = `${baseName}-${nodeId ?? "document-preview"}-${stamp}${ext}`;
 
   const targetPath = path.resolve(outputDir, fileName);
+  assertResolvedFileWithinDirectory(outputDir, targetPath);
   const data = preferred.getData();
   await writeFile(targetPath, data);
 
