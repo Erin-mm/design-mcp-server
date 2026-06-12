@@ -8,6 +8,7 @@ import {
 import AdmZip from "adm-zip";
 import { readPsd } from "ag-psd";
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { mkdir, readdir, writeFile } from "node:fs/promises";
@@ -15,6 +16,9 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+
+import { absoluteFrameForChain } from "./absoluteFrameForChain.js";
+import { assertResolvedFileWithinDirectory } from "./assertResolvedFileWithinDirectory.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -520,30 +524,42 @@ async function renderSketchPreview(
   note: string;
 }> {
   await mkdir(outputDir, { recursive: true });
+  const exportDir = path.join(
+    outputDir,
+    `.render-${Date.now()}-${randomBytes(4).toString("hex")}`
+  );
+  await mkdir(exportDir, { recursive: true });
   let nodeExportFailureNote: string | null = null;
 
   if (nodeId) {
     const sketchtoolPath = await resolveSketchtoolPath();
     if (sketchtoolPath) {
-      const before = new Set(await readdir(outputDir));
+      const before = new Set(await readdir(exportDir));
       try {
         await execFileAsync(sketchtoolPath, [
           "export",
           "layers",
           filePath,
           `--item=${nodeId}`,
-          `--output=${outputDir}`,
+          `--output=${exportDir}`,
           "--formats=png",
           "--scales=1"
         ]);
-        const after = await readdir(outputDir);
+        const after = await readdir(exportDir);
         const created = after.find((name) => !before.has(name));
         if (created) {
-          return {
-            outputPath: path.resolve(outputDir, created),
-            sourceEntry: `sketchtool:${nodeId}`,
-            note: "Exported node preview with sketchtool."
-          };
+          const outputPath = path.resolve(exportDir, created);
+          try {
+            assertResolvedFileWithinDirectory(exportDir, outputPath);
+            return {
+              outputPath,
+              sourceEntry: `sketchtool:${nodeId}`,
+              note: "Exported node preview with sketchtool."
+            };
+          } catch {
+            nodeExportFailureNote =
+              "sketchtool produced a file path outside the output directory; falling back to archive preview.";
+          }
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -575,7 +591,8 @@ async function renderSketchPreview(
   const baseName = path.basename(filePath, ".sketch");
   const fileName = `${baseName}-${nodeId ?? "document-preview"}-${stamp}${ext}`;
 
-  const targetPath = path.resolve(outputDir, fileName);
+  const targetPath = path.resolve(exportDir, fileName);
+  assertResolvedFileWithinDirectory(exportDir, targetPath);
   const data = preferred.getData();
   await writeFile(targetPath, data);
 
@@ -1055,20 +1072,6 @@ function getNodeContext(
   let foundNode: SketchLayerNode | null = null;
   let siblingNodes: SketchLayerNode[] = [];
   const maxChildrenPerNode = 80;
-
-  function absoluteFrameForChain(chain: SketchLayerNode[], node: SketchLayerNode): ReturnType<typeof compactFrame> {
-    let x = 0;
-    let y = 0;
-    for (const item of [...chain, node]) {
-      x += item.frame?.x ?? 0;
-      y += item.frame?.y ?? 0;
-    }
-    const pageRoot = chain[0]?.frame;
-    x -= pageRoot?.x ?? 0;
-    y -= pageRoot?.y ?? 0;
-    const frame = compactFrame(node.frame);
-    return frame ? { ...frame, x: round(x), y: round(y) } : null;
-  }
 
   function prune(
     node: SketchLayerNode,
